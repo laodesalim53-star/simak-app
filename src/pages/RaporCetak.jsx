@@ -67,6 +67,21 @@ function nilaiAkhirTertimbang(perJenis) {
   return (totalNilaiBerbobot / totalBobotTerpakai).toFixed(1)
 }
 
+// BARU — Ambil SEMUA baris dari sebuah query dengan paginasi 1000 baris,
+// karena Supabase membatasi hasil per request (default 1000) sedangkan
+// nilai satu kelas penuh (siswa × mapel × jenis × 2 kompetensi) bisa lebih.
+// `buat` = fungsi yang mengembalikan query baru tiap dipanggil.
+async function ambilSemuaBaris(buat) {
+  const hasil = []
+  for (let dari = 0; ; dari += 1000) {
+    const { data, error } = await buat().order('id').range(dari, dari + 999)
+    if (error) return null
+    hasil.push(...(data || []))
+    if (!data || data.length < 1000) break
+  }
+  return hasil
+}
+
 export default function RaporCetak() {
   const [searchParams] = useSearchParams()
   // FIX (kop/data sekolah tidak sinkron): sebelumnya sekolah_id diambil
@@ -99,6 +114,8 @@ export default function RaporCetak() {
   const [sekolah, setSekolah] = useState(null)
   const [logoUrl, setLogoUrl] = useState('')
   const [fotoSiswaUrl, setFotoSiswaUrl] = useState('')
+  // BARU — { rank, total, rata } atau null kalau belum bisa dihitung
+  const [peringkat, setPeringkat] = useState(null)
 
   useEffect(() => {
     if (!siswaId || !semester || !tahunAjaran) {
@@ -132,6 +149,99 @@ export default function RaporCetak() {
       }
     }
     muatSemua()
+  }
+
+  // BARU — Hitung peringkat siswa di kelasnya.
+  // Skor tiap siswa = rata-rata semua Nilai Akhir (Pengetahuan + Keterampilan,
+  // semua mapel) pada semester & tahun ajaran yang sama. Untuk tiap mapel &
+  // kompetensi dipakai pola yang sama dengan lembar rapor:
+  // capaian_mapel.nilai_akhir (final manual) kalau ada, kalau tidak hitungan
+  // otomatis Tugas 20% + UTS 30% + UAS 50% dari tabel nilai.
+  // Nilai sama -> peringkat sama (1,1,3,...).
+  // Kalau RLS tidak mengizinkan membaca nilai teman sekelas (mis. akun orang
+  // tua), peringkat tidak ditampilkan — bagian itu hanya menampilkan
+  // "belum tersedia", rapor lainnya tetap normal.
+  async function hitungPeringkatKelas(siswaRow) {
+    setPeringkat(null)
+    if (!siswaRow?.kelas_id) return
+
+    const { data: temanKelas, error: errTeman } = await supabase
+      .from('siswa')
+      .select('id')
+      .eq('kelas_id', siswaRow.kelas_id)
+      .eq('status', 'aktif')
+    if (errTeman) return
+    const ids = (temanKelas || []).map((t) => t.id)
+    if (ids.length === 0 || !ids.includes(siswaRow.id)) return
+
+    const [nilaiSemua, capaianSemua] = await Promise.all([
+      ambilSemuaBaris(() =>
+        supabase
+          .from('nilai')
+          .select('siswa_id, mata_pelajaran, kompetensi, jenis, nilai')
+          .eq('semester', semester)
+          .eq('tahun_ajaran', tahunAjaran)
+          .in('siswa_id', ids)
+      ),
+      ambilSemuaBaris(() =>
+        supabase
+          .from('capaian_mapel')
+          .select('siswa_id, mata_pelajaran, jenis, nilai_akhir')
+          .eq('semester', semester)
+          .eq('tahun_ajaran', tahunAjaran)
+          .in('siswa_id', ids)
+      ),
+    ])
+    if (nilaiSemua === null || capaianSemua === null) return
+
+    // kunci `${siswaId}|${mapel}|${kompetensi}` -> data
+    const mentah = {}
+    const manual = {}
+    const kunciSet = new Set()
+
+    for (const n of nilaiSemua) {
+      const kk = n.kompetensi === 'Keterampilan' ? 'Keterampilan' : 'Pengetahuan'
+      const kunci = `${n.siswa_id}|${n.mata_pelajaran}|${kk}`
+      if (!mentah[kunci]) mentah[kunci] = { Tugas: [], UH: [], UTS: [], UAS: [] }
+      const jj = ['Tugas', 'UH', 'UTS', 'UAS'].includes(n.jenis) ? n.jenis : 'Tugas'
+      mentah[kunci][jj].push(n.nilai)
+      kunciSet.add(kunci)
+    }
+    for (const c of capaianSemua) {
+      if (c.nilai_akhir === null || c.nilai_akhir === undefined) continue
+      const kk = c.jenis === 'Keterampilan' ? 'Keterampilan' : 'Pengetahuan'
+      const kunci = `${c.siswa_id}|${c.mata_pelajaran}|${kk}`
+      manual[kunci] = Number(c.nilai_akhir)
+      kunciSet.add(kunci)
+    }
+
+    // siswaId -> daftar nilai akhir (angka)
+    const kumpulan = {}
+    for (const kunci of kunciSet) {
+      const idSiswa = kunci.split('|')[0]
+      let akhir = null
+      if (manual[kunci] !== undefined && !isNaN(manual[kunci])) {
+        akhir = manual[kunci]
+      } else if (mentah[kunci]) {
+        const otomatis = nilaiAkhirTertimbang(mentah[kunci])
+        if (otomatis !== null) akhir = Number(otomatis)
+      }
+      if (akhir === null || isNaN(akhir)) continue
+      if (!kumpulan[idSiswa]) kumpulan[idSiswa] = []
+      kumpulan[idSiswa].push(akhir)
+    }
+
+    const rataPerSiswa = {}
+    Object.entries(kumpulan).forEach(([id, arr]) => {
+      rataPerSiswa[id] = Math.round((arr.reduce((a, b) => a + b, 0) / arr.length) * 100) / 100
+    })
+
+    const rataSaya = rataPerSiswa[siswaRow.id]
+    if (rataSaya === undefined) return
+
+    const semuaRata = Object.values(rataPerSiswa)
+    const rank = 1 + semuaRata.filter((r) => r > rataSaya).length
+    setPeringkat({ rank, total: semuaRata.length, rata: rataSaya })
   }
 
   async function muatSemua() {
@@ -248,6 +358,14 @@ export default function RaporCetak() {
     setEkskulList(ekskulRows || [])
     setCatatan(catatanRow || null)
     setLoading(false)
+
+    // BARU — peringkat dihitung setelah rapor tampil, supaya tidak
+    // memperlambat pemuatan halaman utama. Galat di sini diabaikan.
+    try {
+      await hitungPeringkatKelas(siswaRow)
+    } catch {
+      setPeringkat(null)
+    }
   }
 
   // ---------- Rekap nilai per mapel, dipecah Pengetahuan/Keterampilan, lalu
@@ -714,6 +832,36 @@ export default function RaporCetak() {
             <p className="col-span-2"><span className="text-ink-700/60">Kondisi Kesehatan</span> : {catatan?.kondisi_kesehatan || '-'}</p>
           </div>
           <p className="mb-4 leading-relaxed">{catatan?.catatan || 'Belum ada catatan dari wali kelas.'}</p>
+
+          {/* BARU — F. Prestasi & Peringkat Kelas */}
+          <h2 className="font-display font-semibold mb-2 mt-6">F. Prestasi &amp; Peringkat Kelas</h2>
+          {peringkat ? (
+            <>
+              <div className="grid grid-cols-3 gap-3 mb-2 text-center">
+                <div className="border border-ink-950/20 rounded py-2">
+                  <p className="text-lg font-semibold">{peringkat.rata.toFixed(2)}</p>
+                  <p className="text-xs text-ink-700/60">Rata-rata Nilai</p>
+                </div>
+                <div className="border border-ink-950/20 rounded py-2">
+                  <p className="text-lg font-semibold">
+                    {peringkat.rank} <span className="text-sm font-normal">dari {peringkat.total} siswa</span>
+                  </p>
+                  <p className="text-xs text-ink-700/60">Peringkat Kelas</p>
+                </div>
+                <div className="border border-ink-950/20 rounded py-2">
+                  <p className="text-lg font-semibold">
+                    {peringkat.rank <= 3 ? `Juara ${peringkat.rank} Kelas` : '-'}
+                  </p>
+                  <p className="text-xs text-ink-700/60">Prestasi</p>
+                </div>
+              </div>
+              <p className="text-xs text-ink-700/40 mb-4">
+                Peringkat dihitung dari rata-rata seluruh Nilai Akhir (Pengetahuan &amp; Keterampilan, semua mata pelajaran) siswa aktif di kelas yang sama pada semester ini. Nilai yang sama mendapat peringkat yang sama.
+              </p>
+            </>
+          ) : (
+            <p className="mb-4 text-ink-700/50">Peringkat kelas belum tersedia.</p>
+          )}
 
           <div className="mb-8">
             <span className="text-ink-700/60">Keputusan</span> :{' '}
