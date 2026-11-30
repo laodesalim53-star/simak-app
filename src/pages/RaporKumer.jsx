@@ -12,6 +12,15 @@
 //     jenis mapel: PJOK, Seni, Bahasa, Matematika, IPA/IPS, Agama)
 // Kolom yang dikosongkan terisi otomatis menurut predikat saat disimpan.
 //
+// PRESTASI / RANGKING (baru):
+//   - Rank Mapel : urutan siswa di mapel terpilih menurut Nilai Akhir (langsung
+//     berubah saat nilai diketik).
+//   - Rank Kelas : urutan menurut rata-rata Nilai Akhir SEMUA mapel pada
+//     kompetensi/semester/tahun ajaran yang sama (dari capaian_mapel, jadi
+//     memakai nilai yang sudah tersimpan).
+//   - Prestasi   : lencana "Juara 1/2/3" untuk peringkat 1–3 (nilai sama ->
+//     peringkat sama).
+//
 // SINKRON DENGAN HALAMAN LAMA (tanpa tabel baru):
 //   - Tugas/UTS/UAS disimpan ke tabel `nilai` (kompetensi 'Pengetahuan' atau
 //     'Keterampilan'), jadi langsung muncul di halaman Nilai lama (tab Input / Lihat & Hapus).
@@ -20,12 +29,12 @@
 //     (tab Rekap Nilai, Deskripsi Capaian) dan halaman cetaknya.
 //   - Sebaliknya, nilai yang sudah pernah diinput lewat halaman lama
 //     otomatis tampil di sini saat halaman dibuka.
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { supabase } from '../lib/supabaseClient'
 import { useAuth } from '../lib/AuthContext'
 import Layout from '../components/Layout'
-import { Loader2, Save, Printer } from 'lucide-react'
+import { Loader2, Save, Printer, Trophy } from 'lucide-react'
 import { MAPEL_IJAZAH } from '../components/IjazahPrintTemplate'
 import { kanonikkanOpsiMapel, TOKEN_IPAS_GABUNGAN } from '../utils/mapelIjazahAlias'
 import { JENJANG_OPTS, tebakJenjang, opsiDeskripsi } from '../utils/deskripsiCapaian'
@@ -75,6 +84,13 @@ const WARNA_PREDIKAT = {
   B: 'bg-blue-500/15 text-blue-600',
   C: 'bg-amber-500/15 text-amber-600',
   D: 'bg-red-500/15 text-red-600',
+}
+
+// Warna lencana prestasi untuk peringkat 1–3.
+const LENCANA_JUARA = {
+  1: 'bg-amber-400/20 text-amber-700',
+  2: 'bg-slate-400/20 text-slate-600',
+  3: 'bg-orange-500/15 text-orange-700',
 }
 
 // Deskripsi capaian otomatis menurut predikat (sama dengan template di Rapor.jsx).
@@ -128,6 +144,22 @@ function hitungAkhir(r) {
   return a === null ? null : Math.round(a)
 }
 
+// Peringkat gaya kompetisi: nilai sama -> peringkat sama (1, 1, 3, ...).
+// items: [{ id, skor }] — skor null/undefined = belum punya nilai (tanpa peringkat).
+// Hasil: { [id]: peringkat }
+function hitungPeringkat(items) {
+  const valid = items
+    .filter((i) => i.skor !== null && i.skor !== undefined)
+    .sort((a, b) => b.skor - a.skor)
+  const peta = {}
+  let rank = 0
+  valid.forEach((it, i) => {
+    if (i === 0 || it.skor !== valid[i - 1].skor) rank = i + 1
+    peta[it.id] = rank
+  })
+  return peta
+}
+
 export default function RaporKumer() {
   const { profil, isAdmin } = useAuth()
   const navigate = useNavigate()
@@ -148,6 +180,9 @@ export default function RaporKumer() {
   const [loading, setLoading] = useState(false)
   const [saving, setSaving] = useState(false)
   const [pesan, setPesan] = useState(null) // { tipe: 'ok' | 'galat', teks }
+
+  // siswaId -> { rata, n } : rata-rata Nilai Akhir semua mapel (dari capaian_mapel)
+  const [rataSemua, setRataSemua] = useState({})
 
   // `${siswaId}|${labelMapel}` -> id baris capaian_mapel yang sudah ada
   const capaianIdRef = useRef({})
@@ -231,13 +266,14 @@ export default function RaporKumer() {
     const labelUtama = labelList[0]
     if (!labelUtama || siswaList.length === 0) {
       setBaris([])
+      setRataSemua({})
       return
     }
     setLoading(true)
     setPesan(null)
     const ids = siswaList.map((s) => s.id)
 
-    const [nilaiRes, capRes] = await Promise.all([
+    const [nilaiRes, capRes, semuaRes] = await Promise.all([
       supabase
         .from('nilai')
         .select('siswa_id, jenis, nilai')
@@ -254,11 +290,23 @@ export default function RaporKumer() {
         .eq('semester', semester)
         .eq('tahun_ajaran', tahunAjaran)
         .in('siswa_id', ids),
+      // Nilai Akhir SEMUA mapel — untuk rata-rata & Rank Kelas
+      supabase
+        .from('capaian_mapel')
+        .select('siswa_id, nilai_akhir')
+        .eq('jenis', kompetensi)
+        .eq('semester', semester)
+        .eq('tahun_ajaran', tahunAjaran)
+        .in('siswa_id', ids),
     ])
 
-    if (nilaiRes.error || capRes.error) {
-      setPesan({ tipe: 'galat', teks: 'Gagal memuat data: ' + (nilaiRes.error || capRes.error).message })
+    if (nilaiRes.error || capRes.error || semuaRes.error) {
+      setPesan({
+        tipe: 'galat',
+        teks: 'Gagal memuat data: ' + (nilaiRes.error || capRes.error || semuaRes.error).message,
+      })
       setBaris([])
+      setRataSemua({})
       setLoading(false)
       return
     }
@@ -276,6 +324,21 @@ export default function RaporKumer() {
       if (!nilaiMap[n.siswa_id]) nilaiMap[n.siswa_id] = {}
       nilaiMap[n.siswa_id][n.jenis] = String(n.nilai)
     })
+
+    // Rata-rata Nilai Akhir semua mapel per siswa
+    const perSiswa = {}
+    ;(semuaRes.data || []).forEach((c) => {
+      if (c.nilai_akhir === null || c.nilai_akhir === undefined) return
+      ;(perSiswa[c.siswa_id] ||= []).push(Number(c.nilai_akhir))
+    })
+    const rata = {}
+    Object.entries(perSiswa).forEach(([id, arr]) => {
+      rata[id] = {
+        rata: Math.round((arr.reduce((a, b) => a + b, 0) / arr.length) * 100) / 100,
+        n: arr.length,
+      }
+    })
+    setRataSemua(rata)
 
     setBaris(
       siswaList.map((s) => ({
@@ -456,6 +519,21 @@ export default function RaporKumer() {
 
   const namaMapelTerpilih = mapelOpts.find((o) => o.value === mataPelajaran)?.label || ''
 
+  // ---- Peringkat ----
+  // Rank Mapel: dari Nilai Akhir mapel terpilih, ikut berubah saat mengetik.
+  const rankMapel = useMemo(
+    () => hitungPeringkat(baris.map((r) => ({ id: r.siswaId, skor: hitungAkhir(r) }))),
+    [baris]
+  )
+  // Rank Kelas: dari rata-rata Nilai Akhir semua mapel yang sudah tersimpan.
+  const rankKelas = useMemo(
+    () => hitungPeringkat(baris.map((r) => ({ id: r.siswaId, skor: rataSemua[r.siswaId]?.rata ?? null }))),
+    [baris, rataSemua]
+  )
+  const juaraKelas = baris
+    .filter((r) => rankKelas[r.siswaId] && rankKelas[r.siswaId] <= 3)
+    .sort((a, b) => rankKelas[a.siswaId] - rankKelas[b.siswaId])
+
   return (
     <Layout title="Raport Kumer" subtitle="Input nilai cepat — otomatis sinkron dengan Nilai & Rapor">
       {mapelTidakDikenal.length > 0 && (
@@ -547,7 +625,9 @@ export default function RaporKumer() {
         komponen yang dikosongkan dilewati. Predikat terisi otomatis.{' '}
         Deskripsi bisa dipilih dari dropdown (sesuai jenjang, predikat
         {adalahKeterampilan ? ', dan jenis mapel' : ''}), diketik sendiri, atau dikosongkan agar terisi otomatis.{' '}
-        Tekan Enter untuk pindah ke siswa berikutnya.
+        Tekan Enter untuk pindah ke siswa berikutnya.{' '}
+        <b>Rank Mapel</b> dihitung langsung dari nilai di layar; <b>Rank Kelas</b> dari rata-rata Nilai Akhir semua
+        mapel yang sudah tersimpan (nilai sama = peringkat sama).
       </p>
 
       {pesan && (
@@ -559,6 +639,22 @@ export default function RaporKumer() {
           }`}
         >
           {pesan.teks}
+        </div>
+      )}
+
+      {/* Panel prestasi: juara 1–3 kelas */}
+      {juaraKelas.length > 0 && (
+        <div className="card p-4 mb-4">
+          <div className="flex items-center gap-2 text-sm font-semibold mb-2">
+            <Trophy size={16} className="text-amber-600" /> Peringkat Kelas — Nilai {kompetensi}
+          </div>
+          <div className="flex flex-wrap gap-2">
+            {juaraKelas.map((r) => (
+              <span key={r.siswaId} className={`badge ${LENCANA_JUARA[rankKelas[r.siswaId]]}`}>
+                Juara {rankKelas[r.siswaId]} · {r.nama} ({rataSemua[r.siswaId].rata.toFixed(1)})
+              </span>
+            ))}
+          </div>
         </div>
       )}
 
@@ -574,6 +670,8 @@ export default function RaporKumer() {
               ))}
               <th className="w-20 text-center">Akhir</th>
               <th className="w-20 text-center">Predikat</th>
+              <th className="w-24 text-center">Rank Mapel</th>
+              <th className="w-32 text-center">Rank Kelas</th>
               <th className="min-w-[300px]">Deskripsi Capaian ({kompetensi})</th>
               <th className="w-12 text-center"></th>
             </tr>
@@ -581,21 +679,21 @@ export default function RaporKumer() {
           <tbody>
             {loading && (
               <tr>
-                <td colSpan={8} className="text-center py-8 text-ink-700/50">
+                <td colSpan={10} className="text-center py-8 text-ink-700/50">
                   Memuat...
                 </td>
               </tr>
             )}
             {!loading && mapelOpts.length === 0 && (
               <tr>
-                <td colSpan={8} className="text-center py-8 text-ink-700/50">
+                <td colSpan={10} className="text-center py-8 text-ink-700/50">
                   Belum ada mapel dikenali di profil guru.
                 </td>
               </tr>
             )}
             {!loading && mapelOpts.length > 0 && baris.length === 0 && (
               <tr>
-                <td colSpan={8} className="text-center py-8 text-ink-700/50">
+                <td colSpan={10} className="text-center py-8 text-ink-700/50">
                   Belum ada siswa aktif di kelas ini.
                 </td>
               </tr>
@@ -610,6 +708,7 @@ export default function RaporKumer() {
                       ? opsiDeskripsiKeterampilan(jenjang, predikat, namaMapelTerpilih)
                       : opsiDeskripsi(jenjang, predikat, namaMapelTerpilih)
                     : []
+                const rk = rankKelas[r.siswaId]
                 return (
                   <tr key={r.siswaId}>
                     <td className="font-medium whitespace-nowrap">{r.nama}</td>
@@ -633,6 +732,20 @@ export default function RaporKumer() {
                     <td className="text-center">
                       {predikat ? (
                         <span className={`badge ${WARNA_PREDIKAT[predikat]}`}>{predikat}</span>
+                      ) : (
+                        <span className="text-xs text-ink-700/40">—</span>
+                      )}
+                    </td>
+                    <td className="text-center font-semibold">{rankMapel[r.siswaId] ?? '—'}</td>
+                    <td className="text-center">
+                      {rk ? (
+                        <div className="flex flex-col items-center gap-0.5">
+                          <span className="font-semibold">{rk}</span>
+                          <span className="text-[10px] text-ink-700/50">
+                            rata² {rataSemua[r.siswaId].rata.toFixed(1)} ({rataSemua[r.siswaId].n} mapel)
+                          </span>
+                          {rk <= 3 && <span className={`badge ${LENCANA_JUARA[rk]}`}>🏆 Juara {rk}</span>}
+                        </div>
                       ) : (
                         <span className="text-xs text-ink-700/40">—</span>
                       )}
