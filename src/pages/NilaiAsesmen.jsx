@@ -22,6 +22,27 @@
 //   Admin memuat kelas VI/6; guru memuat kelasnya sendiri.
 //   Catatan: ini hanya pembatas tampilan — amankan juga tabel `nilai_ijazah`
 //   lewat RLS di Supabase.
+//
+// BARU — ISI OTOMATIS DARI RAPOR SEMESTER 1 (Ganjil):
+//   Saat halaman dibuka (dan saat Tahun Pelajaran / Kompetensi diganti), nilai
+//   Semester 1 kelas ini dibaca dari data rapor lalu dimasukkan ke kolom 9
+//   mapel yang MASIH KOSONG. Sel yang terisi otomatis ditandai kuning dan
+//   BELUM tersimpan sampai tombol "Simpan Nilai" ditekan. Sel yang sudah
+//   punya nilai tersimpan di `nilai_ijazah` tidak pernah ditimpa oleh isi
+//   otomatis; untuk menimpa semuanya pakai tombol "Tarik Ulang Sem. 1".
+//
+//   Sumber & aturan baca (sama dengan RaporCetak.jsx / RaporKumer.jsx):
+//   - Semester = 'Ganjil'; tahun_ajaran = Tahun Pelajaran di halaman ini
+//     (kelas 6 semester 1 jatuh di tahun ajaran yang sama dengan tahun
+//     kelulusan, mis. 2026/2027).
+//   - Per siswa & mapel: capaian_mapel.nilai_akhir (jenis = kompetensi
+//     terpilih) kalau ada; kalau tidak, dihitung dari tabel `nilai`
+//     dengan bobot Tugas 20% + UTS 30% + UAS 50% (komponen kosong dilewati,
+//     bobot sisanya dinormalisasi).
+//   - Nama mapel di rapor dicocokkan ke 9 kolom ijazah lewat
+//     kanonikkanOpsiMapel() (alias nama). Mapel IPAS gabungan mengisi
+//     kolom IPA dan IPS sekaligus. Nama mapel yang tidak dikenali dilewati
+//     dan jumlahnya diberitahukan di pesan info.
 import { useEffect, useMemo, useState } from "react";
 import { Navigate } from "react-router-dom";
 import { supabase } from "../lib/supabaseClient";
@@ -29,7 +50,8 @@ import Layout from "../components/Layout";
 import ImporNilaiAsesmenModal from "../components/ImporNilaiAsesmenModal";
 import DetailNilaiSiswaModal from "../components/DetailNilaiSiswaModal";
 import { MAPEL_IJAZAH, jumlahNilai, rataRataNilai } from "../components/IjazahPrintTemplate";
-import { Loader2, Save, FileSpreadsheet, FileEdit } from "lucide-react";
+import { kanonikkanOpsiMapel, TOKEN_IPAS_GABUNGAN } from "../utils/mapelIjazahAlias";
+import { Loader2, Save, FileSpreadsheet, FileEdit, RefreshCw } from "lucide-react";
 
 // Tingkat kelas yang boleh mengakses (Romawi maupun angka diterima).
 const TINGKAT_BOLEH = ["VI", "6", "IX", "9"];
@@ -37,6 +59,127 @@ const normTingkat = (t) => String(t ?? "").trim().toUpperCase();
 
 // Role yang dianggap admin (akses penuh ke laman ini).
 const ROLE_ADMIN = ["admin", "admin_utama", "superadmin", "kepala_sekolah"];
+
+// Semester 1 = 'Ganjil' (sesuai nilai yang dipakai RaporKumer / Rapor).
+const SEMESTER_1 = "Ganjil";
+const KOMPETENSI_OPTS = ["Pengetahuan", "Keterampilan"];
+
+// Bobot Nilai Akhir — HARUS sama dengan Rapor.jsx / RaporKumer.jsx / RaporCetak.jsx.
+const BOBOT_JENIS_NILAI = { Tugas: 0.2, UTS: 0.3, UAS: 0.5 };
+
+function nilaiAkhirTertimbang(perJenis) {
+  let totalNilaiBerbobot = 0;
+  let totalBobotTerpakai = 0;
+  for (const [jenis, bobot] of Object.entries(BOBOT_JENIS_NILAI)) {
+    const arr = perJenis[jenis];
+    if (arr && arr.length > 0) {
+      const rataJenis = arr.reduce((a, b) => a + b, 0) / arr.length;
+      totalNilaiBerbobot += rataJenis * bobot;
+      totalBobotTerpakai += bobot;
+    }
+  }
+  if (totalBobotTerpakai === 0) return null;
+  return totalNilaiBerbobot / totalBobotTerpakai;
+}
+
+// Ambil SEMUA baris dengan paginasi 1000 baris (batas default Supabase).
+// `buat` = fungsi yang mengembalikan query baru tiap dipanggil.
+// Mengembalikan null kalau ada galat.
+async function ambilSemuaBaris(buat) {
+  const hasil = [];
+  for (let dari = 0; ; dari += 1000) {
+    const { data, error } = await buat().order("id").range(dari, dari + 999);
+    if (error) return null;
+    hasil.push(...(data || []));
+    if (!data || data.length < 1000) break;
+  }
+  return hasil;
+}
+
+// Baca nilai rapor Semester 1 untuk daftar siswa.
+// Hasil: { hasil: { [siswaId]: { [keyMapelIjazah]: angka } }, tidakDikenal: [nama mapel] }
+// Melempar Error kalau pembacaan data gagal.
+async function bacaNilaiRaporSemester1(siswaIds, tahunAjaran, kompetensi) {
+  if (siswaIds.length === 0) return { hasil: {}, tidakDikenal: [] };
+
+  const [capaian, nilai] = await Promise.all([
+    ambilSemuaBaris(() =>
+      supabase
+        .from("capaian_mapel")
+        .select("siswa_id, mata_pelajaran, nilai_akhir")
+        .eq("jenis", kompetensi)
+        .eq("semester", SEMESTER_1)
+        .eq("tahun_ajaran", tahunAjaran)
+        .in("siswa_id", siswaIds)
+    ),
+    ambilSemuaBaris(() =>
+      supabase
+        .from("nilai")
+        .select("siswa_id, mata_pelajaran, jenis, nilai")
+        .eq("kompetensi", kompetensi)
+        .eq("semester", SEMESTER_1)
+        .eq("tahun_ajaran", tahunAjaran)
+        .in("siswa_id", siswaIds)
+    ),
+  ]);
+  if (capaian === null || nilai === null) {
+    throw new Error("Gagal membaca nilai rapor Semester 1.");
+  }
+
+  // Nama mapel rapor -> daftar key kolom ijazah ([] kalau tidak dikenali)
+  const cacheKunci = {};
+  const tidakDikenal = new Set();
+  function kunciMapel(nama) {
+    if (cacheKunci[nama] !== undefined) return cacheKunci[nama];
+    const { opsi } = kanonikkanOpsiMapel([nama]);
+    const v = opsi[0]?.value ?? null;
+    let daftar = [];
+    if (v === TOKEN_IPAS_GABUNGAN) daftar = ["ipa", "ips"];
+    else if (v) daftar = [v];
+    if (daftar.length === 0) tidakDikenal.add(nama);
+    cacheKunci[nama] = daftar;
+    return daftar;
+  }
+
+  // 1) Nilai manual/final dari capaian_mapel (prioritas)
+  const manual = {}; // `${siswaId}|${key}` -> angka
+  for (const c of capaian) {
+    if (c.nilai_akhir === null || c.nilai_akhir === undefined) continue;
+    const angka = Number(c.nilai_akhir);
+    if (isNaN(angka)) continue;
+    for (const key of kunciMapel(c.mata_pelajaran)) manual[`${c.siswa_id}|${key}`] = angka;
+  }
+
+  // 2) Nilai mentah dari tabel `nilai` -> hitung tertimbang (cadangan)
+  const mentah = {}; // `${siswaId}|${key}` -> { Tugas:[], UTS:[], UAS:[] }
+  for (const n of nilai) {
+    if (!["Tugas", "UTS", "UAS"].includes(n.jenis)) continue; // UH tidak ikut dihitung
+    const angka = Number(n.nilai);
+    if (isNaN(angka)) continue;
+    for (const key of kunciMapel(n.mata_pelajaran)) {
+      const kunci = `${n.siswa_id}|${key}`;
+      if (!mentah[kunci]) mentah[kunci] = { Tugas: [], UTS: [], UAS: [] };
+      mentah[kunci][n.jenis].push(angka);
+    }
+  }
+
+  // 3) Gabungkan: manual dulu, kalau kosong pakai hitungan otomatis
+  const hasil = {};
+  const semuaKunci = new Set([...Object.keys(manual), ...Object.keys(mentah)]);
+  for (const kunci of semuaKunci) {
+    const [siswaId, key] = kunci.split("|");
+    let akhir = manual[kunci];
+    if (akhir === undefined) {
+      const otomatis = nilaiAkhirTertimbang(mentah[kunci]);
+      if (otomatis === null) continue;
+      akhir = Math.round(otomatis * 100) / 100;
+    }
+    if (!hasil[siswaId]) hasil[siswaId] = {};
+    hasil[siswaId][key] = akhir;
+  }
+
+  return { hasil, tidakDikenal: [...tidakDikenal] };
+}
 
 // Tahun pelajaran default: kalau sekarang Juli-Des, "thn/thn+1"; kalau Jan-Jun, "thn-1/thn".
 function tahunPelajaranDefault() {
@@ -62,6 +205,7 @@ function formatNama(nama) {
 export default function NilaiAsesmen() {
   const [aksesBoleh, setAksesBoleh] = useState(null); // null = masih dicek
   const [tahunPelajaran, setTahunPelajaran] = useState(tahunPelajaranDefault());
+  const [kompetensi, setKompetensi] = useState("Pengetahuan"); // sumber nilai rapor Sem. 1
   const [kelasAktif, setKelasAktif] = useState(null); // kelas 6/9 sesuai hak akses
   const [siswaList, setSiswaList] = useState([]);
   const [nilaiMap, setNilaiMap] = useState({}); // siswa_id -> {pend_agama: .., ...}
@@ -70,6 +214,9 @@ export default function NilaiAsesmen() {
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
   const [detailSiswa, setDetailSiswa] = useState(null); // siswa yang lagi dibuka di modal Detail & Cetak
+  const [autoIsi, setAutoIsi] = useState(new Set()); // sel terisi otomatis: `${siswaId}|${key}`
+  const [infoTarik, setInfoTarik] = useState(null); // { tipe: 'ok' | 'galat', teks }
+  const [menarik, setMenarik] = useState(false);
 
   // Cek hak akses + tentukan kelas yang dimuat (sekali saat halaman dibuka).
   useEffect(() => {
@@ -80,7 +227,7 @@ export default function NilaiAsesmen() {
   useEffect(() => {
     if (aksesBoleh && kelasAktif) loadAll();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tahunPelajaran, kelasAktif, aksesBoleh]);
+  }, [tahunPelajaran, kompetensi, kelasAktif, aksesBoleh]);
 
   async function cekAksesDanMuatKelas() {
     const {
@@ -132,9 +279,52 @@ export default function NilaiAsesmen() {
     setLoading(false);
   }
 
+  // Masukkan nilai rapor Semester 1 ke `mapSekarang`.
+  // timpa=false: hanya sel yang masih kosong (null/undefined) yang diisi.
+  // timpa=true : semua sel yang punya nilai rapor ditimpa.
+  // Mengembalikan { map, tanda, jumlah, tidakDikenal } — TIDAK menyimpan ke database.
+  async function isiDariRapor(daftarSiswa, mapSekarang, timpa) {
+    const { hasil, tidakDikenal } = await bacaNilaiRaporSemester1(
+      daftarSiswa.map((s) => s.id),
+      tahunPelajaran,
+      kompetensi
+    );
+    const map = { ...mapSekarang };
+    const tanda = new Set();
+    for (const s of daftarSiswa) {
+      const dariRapor = hasil[s.id];
+      if (!dariRapor) continue;
+      for (const [key, nilai] of Object.entries(dariRapor)) {
+        const sudahAda = map[s.id]?.[key] !== null && map[s.id]?.[key] !== undefined;
+        if (sudahAda && !timpa) continue;
+        map[s.id] = { ...(map[s.id] || {}), [key]: nilai };
+        tanda.add(`${s.id}|${key}`);
+      }
+    }
+    return { map, tanda, jumlah: tanda.size, tidakDikenal };
+  }
+
+  function pesanTarik(jumlah, tidakDikenal, awalan) {
+    const bagian = [];
+    if (jumlah > 0) {
+      bagian.push(
+        `${awalan}${jumlah} nilai terisi otomatis dari rapor Semester 1 (${kompetensi}, ${tahunPelajaran}) — ditandai kuning. Klik "Simpan Nilai" untuk menyimpan.`
+      );
+    } else {
+      bagian.push(
+        `Tidak ada nilai Semester 1 (${kompetensi}, ${tahunPelajaran}) yang bisa diisi — belum ada nilai rapor, atau semua kolom sudah terisi.`
+      );
+    }
+    if (tidakDikenal.length > 0) {
+      bagian.push(`Mapel rapor tidak dikenali & dilewati: ${tidakDikenal.join(", ")}.`);
+    }
+    return bagian.join(" ");
+  }
+
   async function loadAll() {
     setLoading(true);
     setSaved(false);
+    setInfoTarik(null);
     let siswaQuery = supabase
       .from("siswa")
       .select("*, kelas(tingkat)")
@@ -147,18 +337,65 @@ export default function NilaiAsesmen() {
       supabase.from("nilai_ijazah").select("*").eq("tahun_pelajaran", tahunPelajaran),
       supabase.from("profil_sekolah").select("*").eq("id", 1).maybeSingle(),
     ]);
-    setSiswaList(siswa || []);
+    const daftarSiswa = siswa || [];
+    setSiswaList(daftarSiswa);
     const map = {};
     (nilai || []).forEach((n) => {
       map[n.siswa_id] = n;
     });
-    setNilaiMap(map);
     setSekolah(profilSekolah || null);
+
+    // Isi otomatis dari rapor Semester 1 (hanya sel kosong). Kalau gagal,
+    // halaman tetap tampil dengan nilai tersimpan saja.
+    try {
+      const { map: mapBaru, tanda, jumlah, tidakDikenal } = await isiDariRapor(daftarSiswa, map, false);
+      setNilaiMap(mapBaru);
+      setAutoIsi(tanda);
+      if (jumlah > 0 || tidakDikenal.length > 0) {
+        setInfoTarik({ tipe: "ok", teks: pesanTarik(jumlah, tidakDikenal, "") });
+      }
+    } catch (err) {
+      console.error(err);
+      setNilaiMap(map);
+      setAutoIsi(new Set());
+      setInfoTarik({ tipe: "galat", teks: "Isi otomatis dari rapor Semester 1 gagal: " + err.message });
+    }
     setLoading(false);
+  }
+
+  // Tombol "Tarik Ulang Sem. 1": menimpa semua sel yang punya nilai rapor.
+  async function tarikUlang() {
+    if (
+      !window.confirm(
+        "Tarik ulang nilai Semester 1 dari rapor? Nilai di kolom yang punya data rapor akan DITIMPA (belum tersimpan sampai Anda menekan Simpan Nilai)."
+      )
+    ) {
+      return;
+    }
+    setMenarik(true);
+    setSaved(false);
+    try {
+      const { map, tanda, jumlah, tidakDikenal } = await isiDariRapor(siswaList, nilaiMap, true);
+      setNilaiMap(map);
+      setAutoIsi(tanda);
+      setInfoTarik({ tipe: "ok", teks: pesanTarik(jumlah, tidakDikenal, "Tarik ulang: ") });
+    } catch (err) {
+      console.error(err);
+      setInfoTarik({ tipe: "galat", teks: "Tarik ulang gagal: " + err.message });
+    }
+    setMenarik(false);
   }
 
   function ubahNilai(siswaId, key, value) {
     setSaved(false);
+    // Sel yang diedit manual tidak lagi dianggap "terisi otomatis".
+    setAutoIsi((prev) => {
+      const kunci = `${siswaId}|${key}`;
+      if (!prev.has(kunci)) return prev;
+      const baru = new Set(prev);
+      baru.delete(kunci);
+      return baru;
+    });
     setNilaiMap((prev) => ({
       ...prev,
       [siswaId]: { ...(prev[siswaId] || {}), [key]: value === "" ? null : Number(value) },
@@ -183,8 +420,10 @@ export default function NilaiAsesmen() {
       alert("Gagal menyimpan nilai: " + error.message);
       return;
     }
+    // loadAll() mereset `saved`, jadi tandai tersimpan SETELAH muat ulang selesai.
+    await loadAll();
     setSaved(true);
-    loadAll();
+    setInfoTarik(null);
   }
 
   const sekolahUntukCetak = useMemo(
@@ -250,11 +489,48 @@ export default function NilaiAsesmen() {
             {kelasAktif ? `${kelasAktif.nama_kelas} (Tingkat ${kelasAktif.tingkat})` : "Kelas 6"}
           </div>
         </div>
+        <div>
+          <label className="block text-xs font-semibold text-ink-700/60 mb-1">Sumber Nilai Sem. 1</label>
+          <select
+            className="input-field w-44"
+            value={kompetensi}
+            onChange={(e) => setKompetensi(e.target.value)}
+            disabled={loading || menarik}
+          >
+            {KOMPETENSI_OPTS.map((k) => (
+              <option key={k} value={k}>
+                Rapor {k}
+              </option>
+            ))}
+          </select>
+        </div>
+        <button
+          type="button"
+          className="btn-secondary text-sm whitespace-nowrap"
+          onClick={tarikUlang}
+          disabled={loading || menarik || siswaList.length === 0}
+          title="Baca ulang nilai rapor Semester 1 dan timpa kolom yang punya data rapor"
+        >
+          {menarik ? <Loader2 size={14} className="animate-spin" /> : <RefreshCw size={14} />}
+          Tarik Ulang Sem. 1
+        </button>
         <div className="text-sm text-ink-700/50 flex items-center gap-1.5">
           <FileSpreadsheet size={14} />
           {kelasAktif ? `${siswaList.length} siswa aktif di kelas ${kelasAktif.nama_kelas}` : ""}
         </div>
       </div>
+
+      {infoTarik && (
+        <div
+          className={`mb-4 rounded-lg border px-3 py-2 text-sm ${
+            infoTarik.tipe === "ok"
+              ? "border-amber-200 bg-amber-50 text-amber-800"
+              : "border-red-200 bg-red-50 text-red-800"
+          }`}
+        >
+          {infoTarik.teks}
+        </div>
+      )}
 
       {loading ? (
         <p>Memuat...</p>
@@ -285,19 +561,27 @@ export default function NilaiAsesmen() {
                       <span className="font-semibold">{formatNama(s.nama_lengkap)}</span>
                       <div className="text-xs text-ink-700/50 font-mono">{s.nisn}</div>
                     </td>
-                    {MAPEL_IJAZAH.map((m) => (
-                      <td key={m.key} className="text-right">
-                        <input
-                          type="number"
-                          step="0.01"
-                          min="0"
-                          max="100"
-                          className="w-16 text-right rounded border border-ink-900/15 px-1.5 py-1 text-sm"
-                          value={v[m.key] ?? ""}
-                          onChange={(e) => ubahNilai(s.id, m.key, e.target.value)}
-                        />
-                      </td>
-                    ))}
+                    {MAPEL_IJAZAH.map((m) => {
+                      const otomatis = autoIsi.has(`${s.id}|${m.key}`);
+                      return (
+                        <td key={m.key} className="text-right">
+                          <input
+                            type="number"
+                            step="0.01"
+                            min="0"
+                            max="100"
+                            className={`w-16 text-right rounded border px-1.5 py-1 text-sm ${
+                              otomatis
+                                ? "border-amber-300 bg-amber-50"
+                                : "border-ink-900/15"
+                            }`}
+                            value={v[m.key] ?? ""}
+                            onChange={(e) => ubahNilai(s.id, m.key, e.target.value)}
+                            title={otomatis ? "Terisi otomatis dari rapor Semester 1 — belum tersimpan" : undefined}
+                          />
+                        </td>
+                      );
+                    })}
                     <td className="text-right font-semibold">{jumlahNilai(v).toFixed(2)}</td>
                     <td className="text-right font-semibold">{rataRataNilai(v).toFixed(2)}</td>
                     <td className="text-right">
