@@ -43,6 +43,7 @@ const KONFIG = {
 
     // Mode Perorangan: Sabtu ikut dianggap libur (format manual KUA)
     sabtuLibur: true,
+    abaikanLiburSemester: true, // kantor tidak mengenal libur semester
     // Istilah nama hari libur di mode Perorangan (KUA memakai "AHAD")
     namaHariMinggu: 'AHAD',
     namaHariSabtu: 'SABTU',
@@ -450,7 +451,10 @@ export default function DaftarHadirPegawai() {
         const peta = new Map()
         for (let h = 1; h <= jumlahHari; h++) {
           const status = getStatusTanggal(toISODate(tahun, bulan, h), overrides)
-          if (status && isKodeLibur(status.kode)) {
+          const liburSemester =
+            status?.kode === 'LS' || /semester/i.test(status?.keterangan || '')
+
+          if (status && isKodeLibur(status.kode) && !(K.abaikanLiburSemester && liburSemester)) {
             peta.set(h, status.keterangan || 'Libur')
           }
         }
